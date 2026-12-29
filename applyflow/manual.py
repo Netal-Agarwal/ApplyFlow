@@ -46,9 +46,9 @@ def backup(store, path: Path) -> Path:
 def batch_rows(store, profile, day: str, dnc=None) -> list[dict]:
     """The stored batch for `day`, one dict per row, with anything that breaks the rules in `problems`."""
     from applyflow.drafting import load_facts
-    from applyflow.outreach import build_items
+    from applyflow.outreach import all_items
     facts = load_facts(profile)
-    items = {i.target_id: i for i in build_items(store, profile, dnc)}
+    items = {i.target_id: i for i in all_items(store, profile, dnc, date.fromisoformat(day))}
     sent_before = {e["email"].split("@")[-1] for e in store.events()
                    if e["event"] == "sent" and (e["batch_date"] or e["event_date"]) != day}
     excluded = store.excluded_contacts()
@@ -64,7 +64,7 @@ def batch_rows(store, profile, day: str, dnc=None) -> list[dict]:
             problems.append(f"status {it.status}")
         if a is None or a.email != r["email"]:
             problems.append("address changed since it was queued")
-        if it.status == "ready" and r["email"].split("@")[-1] in sent_before:
+        if it.status == "ready" and it.contact_state != "recontact" and r["email"].split("@")[-1] in sent_before:
             problems.append("domain emailed before")
         if r["email"] in excluded or (dnc is not None and dnc.blocks(r["email"])):
             problems.append("excluded / do-not-contact")
@@ -90,20 +90,36 @@ def batch_rows(store, profile, day: str, dnc=None) -> list[dict]:
                     "email": r["email"], "kind": a.kind if a else "", "rg": "role" if it.kind == "role" else "general",
                     "role": it.inputs.role_title if it.kind == "role" else "", "attach": attach, "large": it.large,
                     "subject": d.subject if d else "", "body": d.body if d else "", "evidence": evidence,
+                    "track": it.track, "da_reason": da_line(it), "state": it.contact_state, "state_note": it.contact_note,
                     "problems": problems})
     return out
 
 
-def write_batch_md(rows: list[dict], path: Path, day: str) -> Path:
+def da_line(it) -> str:
+    """DA-1: the DA-fit decision in one line: score, level, and the reasons that made it."""
+    if it.track != "da":
+        return ""
+    made = [r for r in it.da_reasons if not r.startswith(("0 ", "= "))]
+    return f"{it.da_score} {it.da_level}: " + "; ".join(made)
+
+
+def write_batch_md(rows: list[dict], path: Path, day: str, resume_pdf: str = "") -> Path:
     from collections import Counter
     good = [o for o in rows if "company" in o]
-    lines = ["| # | Company | Sector | Size | Contact | Email | Type | Email kind | Attach PDF? | Subject |",
+    da = any(o.get("track") == "da" for o in good)
+    lines = ([f"**DA track.** Attach the DA resume to every email" + (f": `{resume_pdf}`" if resume_pdf else "")
+              + ". Not the SDE one.", ""] if da else [])
+    lines += ["| # | Company | Sector | Size | Contact | Email | Type | Email kind | Attach PDF? | Subject |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     for o in good:
         kind = f"role: {o['role']}" if o["rg"] == "role" else "general"
         lines.append(f"| {o['n']} | {o['company']} | {o['sector']} | {o['size'] if o['size'] is not None else '?'} | "
                      f"{o['contact']} | {o['email']} | {KIND_LABELS.get(o['kind'], o['kind'])} | {kind} | "
                      f"{'yes' if o['attach'] else 'no'} | {o['subject']} |")
+    if da:
+        lines += ["", "| # | Company | New / re-contact | DA fit |", "|---|---|---|---|"]
+        lines += [f"| {o['n']} | {o['company']} | {o['state']}: {o['state_note']} | {o['da_reason'].replace('|', '/')} |"
+                  for o in good]
     evid = [o for o in good if o["evidence"]]
     lines += ["", f"By type: {dict(Counter(KIND_LABELS.get(o['kind'], o['kind']) for o in good))}",
               f"By sector: {dict(Counter(o['sector'] for o in good))}",
@@ -135,10 +151,30 @@ def followup_checklist(store, profile, day: date, cap: int, dnc=None):
     """(follow-ups due on `day`, why others aren't) in manual mode (no Gmail records needed)."""
     from applyflow.drafting import load_facts
     from applyflow.followups import due_followups
-    from applyflow.outreach import build_items
-    items = build_items(store, profile, dnc, day=day)
+    from applyflow.da_drafting import has_da_facts, load_da_facts
+    from applyflow.outreach import all_items
+    items = all_items(store, profile, dnc, day)
     return due_followups(store, items, day, profile.outreach["sending"], load_facts(profile), dnc, cap=cap,
-                         manual=True)
+                         manual=True, facts_da=load_da_facts(profile) if has_da_facts(profile) else None,
+                         hold=followup_holds(store, items, day))
+
+
+def followup_holds(store, items: list, day: date) -> dict[str, str]:
+    """DA-1: sent targets whose follow-up waits: on an earlier checklist never recorded as sent or skipped (it may
+    have gone out), or an SDE one at a company that has a DA email queued or sent."""
+    out = {}
+    queued = {r["target_id"] for r in store.conn.execute("SELECT target_id FROM send_queue")}
+    da = {it.company_id for it in items if it.track == "da" and (it.status == "sent" or it.target_id in queued)}
+    for it in items:
+        if it.track != "da" and it.company_id in da:
+            out[it.target_id] = "a DA email to this company is queued or sent"
+    done = {e["target_id"] for e in store.events() if e["event"] == "followup"}
+    for r in store.conn.execute("SELECT key, value FROM app_state WHERE key LIKE 'followups:%' ORDER BY key"):
+        if r["key"][10:] < day.isoformat():
+            for tid in json.loads(r["value"] or "[]"):
+                if tid not in done:
+                    out[tid] = f"on the {r['key'][10:]} checklist, never marked sent or skipped"
+    return out
 
 
 def write_followups_md(due, why_not: dict, path: Path, day: str) -> Path:
@@ -217,6 +253,8 @@ def daily(store, profile, sent_day: date, next_day: date | None = None, skip: tu
         key, email = sent_ids[tid]
         store.add_event(tid, key, email, "followup", s, s)
         res.followups_marked.append(f"{tid} -> {email}")
+    if any(t in skip_followups for t in planned):          # skipped: no longer waiting on that day's checklist
+        store.set_state(f"followups:{s}", json.dumps([t for t in planned if t not in skip_followups]))
     if res.followups_marked:
         from applyflow.outreach import refresh_drafts
         refresh_drafts(store, profile, dnc)
@@ -233,9 +271,17 @@ def daily(store, profile, sent_day: date, next_day: date | None = None, skip: tu
         return res
     fresh = fresh_factory(nxt) if fresh_factory else None
     res.batch = make_queue(store, profile, nxt, None, dnc, fresh=fresh)
+    return write_day_files(store, profile, nxt, res, followups, dnc, out_dir)
+
+
+def write_day_files(store, profile, day: date, res: DailyResult, followups: int = 10, dnc=None,
+                    out_dir: Path = config.OUTPUT_DIR) -> DailyResult:
+    """batch_<day>.md and followups_<day>.md for an already stored batch; stores the day's follow-up checklist."""
+    res.next_day = day.isoformat()
     res.rows = batch_rows(store, profile, res.next_day, dnc)
-    res.batch_path = write_batch_md(res.rows, out_dir / f"batch_{res.next_day}.md", res.next_day)
-    res.followups, res.followup_skips = followup_checklist(store, profile, nxt, followups, dnc)
+    res.batch_path = write_batch_md(res.rows, out_dir / f"batch_{res.next_day}.md", res.next_day,
+                                    profile.outreach["da"]["resume_pdf"])
+    res.followups, res.followup_skips = followup_checklist(store, profile, day, followups, dnc)
     store.set_state(f"followups:{res.next_day}", json.dumps([f.item.target_id for f in res.followups]))
     res.followups_path = write_followups_md(res.followups, res.followup_skips, out_dir / f"followups_{res.next_day}.md",
                                             res.next_day)

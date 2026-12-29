@@ -210,7 +210,7 @@ class Facts:
 def _flatten(value: Any, out: list[str]) -> None:
     if isinstance(value, dict):
         for k, v in value.items():
-            if k != "keywords":           # matching hints, not facts
+            if k not in ("keywords", "pitches", "second", "mark", "kind"):    # hints and DA wording, not facts
                 _flatten(v, out)
     elif isinstance(value, list):
         for v in value:

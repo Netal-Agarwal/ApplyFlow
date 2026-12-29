@@ -67,6 +67,17 @@ DEFAULT_OUTREACH = {
         "hiring_max_bounce_rate": 0.10,  # hiring_window hiring-inbox sends bounced (was 3 of 20 until 2026-11-02)
         "general_inbox_max_team": None,  # hello@ only at startups (sector) of at most this many people (unknown ok)
     },
+    "track": "sde",                    # DA-1: which track `queue` / `daily` build batches for: sde | da
+    "da": {
+        "min_words": 110, "max_words": 140,
+        "min_team_size": 20,           # companies known to be smaller are a weak fit (no analyst seat yet)
+        "founder_max_team": 50,        # founders / CTOs are written to only up to this size (unknown size counts as small)
+        "recontact_after_days": 30,    # a company emailed before is eligible this long after its last email
+        "resume_pdf": "",              # the DA resume (config/private/...), named in the batch file
+        "large_companies": [],         # names / domains reviewed as over 300 people where no source gives a headcount
+        "exclude": [],                 # names / domains reviewed out of the DA track
+        "sectors": {},                 # name / domain -> sector, where the company's words mislead the scorer
+    },
     "require_written_draft": False,    # 2f: queue only targets whose draft is a validated Claude draft
     "require_company_fit": True,       # 2026-11-03: India team or remote-India hiring, and a software / tech company
     "min_words": 160,                  # draft length between the greeting and the sign-off (2d format)
@@ -297,6 +308,7 @@ def _outreach(raw: dict[str, Any]) -> dict[str, Any]:
     out = {**DEFAULT_OUTREACH, **raw}
     out["tier3"] = {**DEFAULT_OUTREACH["tier3"], **(raw.get("tier3") or {})}
     out["type_gates"] = {**DEFAULT_OUTREACH["type_gates"], **(raw.get("type_gates") or {})}
+    out["da"] = {**DEFAULT_OUTREACH["da"], **(raw.get("da") or {})}
     out["sending"] = {**DEFAULT_OUTREACH["sending"], **(raw.get("sending") or {})}
     return out
 

@@ -38,6 +38,8 @@ decision-maker. Big companies are kept but mostly filter out (senior roles).
      `tests/test_supply_2g.py` and `tests/test_replies_2g.py`.
    - **2h supply refill (wide search, seeds, direct-apply list) - done (2026-11-03)**, see "Phase 2h notes" and
      `tests/test_supply_2h.py`.
+   - **DA-1 Data Analyst track - done (2026-12-29)**, see "Phase DA-1 notes" and `tests/test_da1.py`. **New batches
+     are DA only since 2026-12-30** (`outreach.track: da`); remaining SDE follow-ups are cancelled.
 3. Sending & follow-ups - engine built 2026-11-01 (see "Phase 3 notes", `tests/test_sending_3.py`) but **not used:
    sending is manual since 2026-11-02** (see "Manual sending notes", `tests/test_manual_3.py`). The original plan:
    Gmail API (OAuth) from the user's **personal Gmail**.
@@ -118,6 +120,13 @@ python -m applyflow daily --sent D [--next D] [--skip ID] [--skip-followup ID] [
 python -m applyflow contacts --wide [--shard 0/4]   # 2h: up to 25 own pages (sitemap, blog, press, careers, PDFs)
 python -m applyflow supply --consultancies --saas --fintech-seeds --shard 0/8   # 2h: parallel seed verification
 python -m applyflow direct-apply       # 2h: output/direct_apply.csv (fitting roles at large / form-only / bounced companies)
+python -m applyflow da-fit [--explain "Co"]   # DA-1: score every company for the analyst track (offline, stored)
+python -m applyflow contacts --da --limit 160 [--shard i/n]   # DA-1: contact search for the best DA-fit companies
+python -m applyflow role-check --da [--large] [--shard i/n]   # DA-1: analyst openings (review every "yes" by hand)
+python -m applyflow direct-apply --da  # DA-1: output/direct_apply_da.csv (large companies with no hiring inbox)
+python -m applyflow import-drafts --dir output/drafts/written_da     # DA-1: only the DA drafts
+python -m applyflow cancel-followups --track sde [--through D]   # stop a track's follow-ups, nothing marked sent
+python -m applyflow batch-files --date D   # DA-1: batch / follow-up files and report for a batch `queue` stored
 python -m applyflow gmail-login        # 3 (engine, unused): OAuth (gmail.send + gmail.readonly), token in config/private/
 python -m applyflow reconcile [--from 2026-10-21 --to 2026-10-29] [--release] [--no-inbox]
 python -m applyflow plan [--date D] [--no-fresh]      # 3: next working day: 30 new + follow-ups (<=15) + retries
@@ -789,6 +798,48 @@ Open points:
 2. Castler is reopened through hr@castler.com after careers@ bounced (the 2g reopen rule), although the outcome was
    recorded with `--stop`; decide whether a mailbox-level NDR should stop the whole domain.
 3. direct_apply.csv is thin (13 rows): JS-rendered careers sites can't be read; 40 companies show no careers page.
+
+## Phase DA-1 notes (Data Analyst track, 2026-12-29)
+
+- **Track** (`sde` | `da`): columns on send_queue, outreach_events, written_drafts, role_matches; DA target id =
+  `da-` + the SDE id (`da-pool-dataweave-com`), so one company can have both. `outreach.all_items` = SDE items +
+  `da.build_da_items`; `make_queue` keeps only `profile.outreach["track"]`. The Phase 3 engine (`plan` / `send`)
+  refuses to run on the DA track. SDE records, locks and drafts are never rewritten.
+- **Facts**: `candidate.facts_da` in profile.yaml (from `config/private/Netal_Agarwal_Resume_DA.pdf`) is all a DA draft
+  may say. Each project has a `kind` (commerce / experiment / documents), a `mark` and one-figure sentences. VigilMCP
+  and SDE-only projects fail validation.
+- **Format** (rule set "da", `da_drafting.py`): 110-140 words; own-voice company line with an analysis reason, 1-2
+  projects with one figure each (Olist: commerce / consumer / logistics / travel / health; A/B test: fintech / SaaS /
+  martech / edtech; Judicial AI only `legal_docs`), availability, one question, "My resume is attached.", no link.
+  Also fails: 8+ words copied from the site, American spelling, any mention of an earlier email.
+  **Wording (user, 2026-12-29)**: the Olist and A/B analyses are done (`findings: true`): past-tense findings, never
+  progress wording ("so far", "I'm working on") nor "completed / finished / launched". When the A/B test leads, it gives
+  $0.77 (95% CI $0.49-$1.05) and that the $388 per 1,000 in-sample gain did not hold up on the 50/50 hold-out (`must_say`,
+  `never_alone`, `figures` in facts_da). Every opening line says "graduating in May 2027". Judicial AI is still ongoing.
+  It can't catch an invented experience ("most ... I've seen"): read each line for that.
+- **`da_fit`** (`da.py`, stored in `da_targets`): 60 points for a strong sector, then size, data words, funding, India;
+  strong / medium are eligible. `outreach.da.sectors / exclude / large_companies` in profile.yaml are the reviewed
+  overrides (keyword sectors mislabel: read the homepage text before drafting). Consumer goods, logistics and NBFC words
+  no longer block a company on this track; the India, shut-down, large-company and never_cold_email rules do.
+- **Re-contact** (`recontact_policy`): never-emailed first; earlier SDE companies only after 30 days with no reply, bounce
+  or stop; interested / needs_action / declined / auto_ack / DNC / excluded never; declined_warm from its recheck date.
+  Rows on an unmarked earlier batch (or checklist) are held, not guessed.
+- **Analyst roles** (`analyst_role_match`): most "yes" results were false (employee profiles, form drop-downs, another
+  company's hiring drive, a dead link), so an unlinked title now needs opening words after it. Confirmed: Gramener
+  "Marketing Analyst" (role email drafted) and Jumbotail "Decision Science Analyst" (no address: direct_apply_da.csv).
+- **Sharded contact search**: one shard hung on a slow connection (no CPU, no log line for 4 minutes); stop that process
+  and rerun its shard, finished lookups are kept.
+- Live 2026-12-29: 3,945 companies: strong 843, medium 190, weak 2,481, excluded 431. 95 DA drafts written
+  (`output/drafts/drafts_da.py` + `openings_da.json`), all passing. **30 Dec batch stored**: 27 hiring inboxes, 2 named
+  founders, 1 founders@, 0 guesses, all never emailed, all fresh (Cashfree's careers@ was gone and dropped). After it: 111
+  sendable, 2 full 30/day days. DB backups: `data/applyflow.pre-da1.db`, `pre-da1-contacts.db`, `pre-1230-queue.db`.
+
+Open points:
+1. The 4 Nov SDE batch (30) and its 10 follow-ups were marked sent on 2026-12-29, dated 4 Nov (the user confirmed
+   sending them; backup `data/applyflow.pre-1104-marked.db`). No replies or bounces from that day are recorded yet.
+2. All remaining SDE follow-ups were cancelled on 2026-12-29 (`cancel-followups --track sde`, 193 waiting; user decision:
+   originals 6+ weeks old, SDE track paused). No event is written, so those companies stay open to the re-contact policy.
+3. After two full days the DA supply is mostly hello@ (5/day cap): another `contacts --da` round is the next lever.
 
 ## Calibration backlog
 

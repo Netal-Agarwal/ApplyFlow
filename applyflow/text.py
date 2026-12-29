@@ -37,14 +37,20 @@ def _phrase_regex(phrase: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
 
 
+def _may_contain(lowered: str, phrase: str) -> bool:
+    """A cheap test before the regex: the phrase's first word must be in the text at all."""
+    return phrase.lower().split(" ", 1)[0] in lowered
+
+
 def contains_phrase(text: str, phrase: str) -> bool:
     """Case-insensitive whole-word/phrase match."""
-    return bool(_phrase_regex(phrase).search(text.lower()))
+    lowered = text.lower()
+    return _may_contain(lowered, phrase) and bool(_phrase_regex(phrase).search(lowered))
 
 
 def matching_phrases(text: str, phrases: list[str]) -> list[str]:
     lowered = text.lower()
-    return [p for p in phrases if _phrase_regex(p).search(lowered)]
+    return [p for p in phrases if _may_contain(lowered, p) and _phrase_regex(p).search(lowered)]
 
 
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,}")

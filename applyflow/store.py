@@ -248,6 +248,22 @@ CREATE TABLE IF NOT EXISTS excluded_contacts ( -- 2e: addresses reviewed out (sa
     excluded_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS da_targets (        -- DA-1: every pool / target company scored for analyst outreach
+    company_key TEXT PRIMARY KEY,
+    target_id   TEXT NOT NULL,                 -- "da-" + the company's SDE target id
+    track       TEXT NOT NULL DEFAULT 'da',
+    company     TEXT NOT NULL,
+    display     TEXT,                          -- the name an email uses, when reviewed ('' = the stored one)
+    domain      TEXT,
+    level       TEXT NOT NULL,                 -- strong | medium | weak | excluded
+    score       INTEGER NOT NULL,              -- da_fit, 0-100
+    sector      TEXT,
+    team_size   INTEGER,
+    large       INTEGER NOT NULL DEFAULT 0,    -- over 300 people: published hiring inbox only
+    reasons     TEXT NOT NULL,                 -- JSON list, one per decision
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS collection_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     board_key   TEXT NOT NULL,
@@ -328,6 +344,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def track_of(target_id: str) -> str:
+    """DA-1: the track of a target id: DA targets are "da-<the company's SDE target id>"."""
+    return "da" if target_id.startswith("da-") else "sde"
+
+
 class Store:
     def __init__(self, path: Path | str):
         if str(path) != ":memory:":
@@ -373,7 +394,11 @@ class Store:
                                      ("manual_targets", "role_seen", "TEXT"), ("contacts", "evidence", "TEXT"),
                                      ("outreach_events", "kind", "TEXT"), ("outreach_events", "outcome", "TEXT"),
                                      ("outreach_events", "recheck_date", "TEXT"), ("outreach_events", "note", "TEXT"),
-                                     ("outreach_events", "keep_followup", "INTEGER")):
+                                     ("outreach_events", "keep_followup", "INTEGER"),
+                                     # DA-1: everything stored before the DA track is SDE
+                                     *((t, "track", "TEXT NOT NULL DEFAULT 'sde'") for t in
+                                       ("contact_checks", "drafts", "written_drafts", "outreach_events", "send_queue",
+                                        "role_matches"))):
             cols = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
@@ -731,11 +756,11 @@ class Store:
                 d, i = it.draft, it.inputs
                 self.conn.execute(
                     "INSERT INTO drafts (target_id, company_key, company, kind, to_email, contact_name, contact_role, "
-                    "confidence, send_tier, status, resume_action, subject, body, source, notes, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "confidence, send_tier, status, resume_action, subject, body, source, notes, updated_at, track) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (it.target_id, it.company_key, i.company, i.kind, i.to_email, i.contact_name, i.contact_role,
                      i.confidence, it.send_tier, it.status, d.resume_action, d.subject, d.body, d.source,
-                     json.dumps(d.failures), now))
+                     json.dumps(d.failures), now, getattr(it, "track", "sde")))
 
     def drafts(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM drafts ORDER BY target_id").fetchall()
@@ -743,9 +768,10 @@ class Store:
     def save_written(self, target_id: str, subject: str, body: str, file: str) -> None:
         with self.conn:
             self.conn.execute(
-                "INSERT INTO written_drafts (target_id, subject, body, file, imported_at) VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO written_drafts (target_id, subject, body, file, imported_at, track) VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(target_id) DO UPDATE SET subject=excluded.subject, body=excluded.body, "
-                "file=excluded.file, imported_at=excluded.imported_at", (target_id, subject, body, file, _now()))
+                "file=excluded.file, imported_at=excluded.imported_at", (target_id, subject, body, file, _now(),
+                                                                          track_of(target_id)))
 
     def written_drafts(self) -> dict[str, sqlite3.Row]:
         return {r["target_id"]: r for r in self.conn.execute("SELECT * FROM written_drafts")}
@@ -756,10 +782,10 @@ class Store:
         with self.conn:
             self.conn.execute(
                 "INSERT INTO outreach_events (target_id, company_key, email, event, event_date, batch_date, "
-                "recorded_at, send_tier, kind, outcome, recheck_date, note, keep_followup) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "recorded_at, send_tier, kind, outcome, recheck_date, note, keep_followup, track) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (target_id, company_key, email.lower(), event, event_date, batch_date, _now(), send_tier, kind,
-                 outcome, recheck_date, note, int(keep_followup)))
+                 outcome, recheck_date, note, int(keep_followup), track_of(target_id)))
 
     def add_reply_contact(self, company_key: str, company: str, name: str, role: str, email: str,
                           source_url: str) -> None:
@@ -795,8 +821,9 @@ class Store:
             ordered = [(r["target_id"], r["email"], r["send_tier"]) for r in kept]
             ordered += [r for r in rows if r[0] not in {k[0] for k in ordered}]
             for pos, (target_id, email, tier) in enumerate(ordered, start=1):
-                self.conn.execute("INSERT INTO send_queue (batch_date, position, target_id, email, send_tier) "
-                                  "VALUES (?, ?, ?, ?, ?)", (batch_date, pos, target_id, email, tier))
+                self.conn.execute("INSERT INTO send_queue (batch_date, position, target_id, email, send_tier, track) "
+                                  "VALUES (?, ?, ?, ?, ?, ?)", (batch_date, pos, target_id, email, tier,
+                                                                track_of(target_id)))
 
     def queue(self, batch_date: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM send_queue WHERE batch_date = ? ORDER BY position",
@@ -1012,27 +1039,55 @@ class Store:
 
     def save_role_match(self, company_key: str, source: str, match: str, title: str = "", url: str = "",
                         job_id: str = "", location: str = "", experience: str = "", salary: str = "",
-                        new_grads_ok: bool = False, posted_at: str = "", note: str = "") -> None:
+                        new_grads_ok: bool = False, posted_at: str = "", note: str = "", track: str = "sde") -> None:
+        """DA-1: an analyst opening is stored with track 'da' under the source 'da:<source>'."""
+        if track == "da" and not source.startswith("da:"):
+            source = f"da:{source}"
         with self.conn:
             self.conn.execute(
                 "INSERT INTO role_matches (company_key, source, match, title, url, job_id, location, experience, salary, "
-                "new_grads_ok, posted_at, note, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "new_grads_ok, posted_at, note, checked_at, track) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(company_key, source) DO UPDATE SET match=excluded.match, title=excluded.title, "
                 "url=excluded.url, job_id=excluded.job_id, location=excluded.location, experience=excluded.experience, "
                 "salary=excluded.salary, new_grads_ok=excluded.new_grads_ok, posted_at=excluded.posted_at, "
                 "note=excluded.note, checked_at=excluded.checked_at",
                 (company_key, source, match, title, url, job_id, location, experience, salary, int(new_grads_ok),
-                 posted_at, note, _now()))
+                 posted_at, note, _now(), track))
 
-    def role_matches(self) -> dict[str, list[sqlite3.Row]]:
+    def role_matches(self, track: str = "sde") -> dict[str, list[sqlite3.Row]]:
         """company_key -> its role matches, best first (yes before unknown before no; postings before pages)."""
         out: dict[str, list[sqlite3.Row]] = {}
         for r in self.conn.execute(
-                "SELECT * FROM role_matches ORDER BY company_key, CASE match WHEN 'yes' THEN 0 WHEN 'unknown' THEN 1 "
+                "SELECT * FROM role_matches WHERE track = ? ORDER BY company_key, CASE match WHEN 'yes' THEN 0 WHEN 'unknown' THEN 1 "
                 "ELSE 2 END, CASE source WHEN 'hn_archive' THEN 0 WHEN 'yc_jobs' THEN 1 WHEN 'manual' THEN 2 "
-                "WHEN 'board' THEN 3 ELSE 4 END, posted_at DESC"):
+                "WHEN 'board' THEN 3 ELSE 4 END, posted_at DESC", (track,)):
             out.setdefault(r["company_key"], []).append(r)
         return out
+
+    # -- DA track (DA-1) -------------------------------------------------------------
+
+    def save_da_targets(self, fits) -> None:
+        """Replace the DA fit of these companies (a reviewed display name is kept)."""
+        now = _now()
+        with self.conn:
+            for f in fits:
+                self.conn.execute(
+                    "INSERT INTO da_targets (company_key, target_id, track, company, display, domain, level, score, sector, "
+                    "team_size, large, reasons, updated_at) VALUES (?, ?, 'da', ?, '', ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(company_key) DO UPDATE SET company=excluded.company, domain=excluded.domain, "
+                    "level=excluded.level, score=excluded.score, sector=excluded.sector, team_size=excluded.team_size, "
+                    "large=excluded.large, reasons=excluded.reasons, updated_at=excluded.updated_at",
+                    (f.key, f.target_id, f.company, f.domain, f.level, f.score, f.sector, f.team_size, int(f.large),
+                     json.dumps(f.reasons, ensure_ascii=False), now))
+
+    def da_targets(self, levels: tuple[str, ...] = ()) -> dict[str, sqlite3.Row]:
+        cond = f"WHERE level IN ({','.join('?' for _ in levels)})" if levels else ""
+        return {r["company_key"]: r for r in self.conn.execute(
+            f"SELECT * FROM da_targets {cond} ORDER BY score DESC, company", levels)}
+
+    def set_da_display(self, company_key: str, display: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE da_targets SET display = ? WHERE company_key = ?", (display, company_key))
 
     def exclude_contact(self, email: str, why: str) -> None:
         with self.conn:
@@ -1051,7 +1106,7 @@ class Store:
             "SELECT j.*, s.score, s.tier, s.family, s.track, s.location_class, s.experience_years, s.sponsorship, "
             "s.action, s.contact_hint, s.lead_project, s.matched_skills, s.reasons, s.merged_locations "
             "FROM role_matches m JOIN jobs j ON j.id = m.job_id JOIN scores s ON s.job_id = j.id "
-            "WHERE m.match = 'yes' AND j.active = 1 AND s.tier = 'skip' ORDER BY s.score DESC, j.company")
+            "WHERE m.match = 'yes' AND m.track = 'sde' AND j.active = 1 AND s.tier = 'skip' ORDER BY s.score DESC, j.company")
             if r["id"] not in seen]
         return rows
 

@@ -19,13 +19,14 @@ from datetime import date, timedelta
 from applyflow.drafting import SIGN_OFF, Facts, split_body, word_count
 
 GENERIC_ROLES = "a January 2027 internship or a 2027 new-grad role"
+DA_GENERIC_ROLES = "a data analyst internship or a full-time analyst role from mid-2027"
 
 # {line} is the company line from the original draft (or a shorter form of it, or nothing) followed by a space.
 VARIANTS = [
     "I'm following up on {earlier} about {role} at {company}. {line}I'd still love to contribute, "
     "and I'm happy to share more about my projects. Would you be open to a short call in the coming weeks?",
     "A short follow-up on my note about {role} at {company}. {line}I know inboxes get busy, so no pressure at all. "
-    "If it helps, I can send anything else you need. Would a 15-minute chat sometime this month suit you?",
+    "If it helps, I can send anything else you need. Would a 15-minute chat in the next few weeks suit you?",
     "I wanted to check back on my earlier email about {role} at {company}. {line}I remain very interested and "
     "would be glad to talk through my backend work. Is there any chance this could fit {company}'s plans for 2027?",
 ]
@@ -103,18 +104,19 @@ def earlier_phrase(sent: date | None, day: date | None) -> str:
 
 def build_followup(target_id: str, greeting: str, company: str, role_title: str, original_body: str, facts: Facts,
                    lo: int = 50, hi: int = 70, variant: int | None = None, sent: date | None = None,
-                   day: date | None = None) -> tuple[str, int]:
+                   day: date | None = None, track: str = "sde") -> tuple[str, int]:
     """(body, variant). The longest company-line form that keeps the message within lo-hi words. `sent` / `day`
     (the original's date, the follow-up's date) decide whether it may say 'last week'."""
     v = variant_for(target_id) if variant is None else variant
     earlier = earlier_phrase(sent, day)
-    role = f"the {role_title} role" if role_title else GENERIC_ROLES
+    role = f"the {role_title} role" if role_title else DA_GENERIC_ROLES if track == "da" else GENERIC_ROLES
+    template = VARIANTS[v].replace("my backend work", "my analysis projects") if track == "da" else VARIANTS[v]
     line = company_line(original_body, company)
     signature = "\n".join(facts.signature(resume=True))
     message = ""
     for option in line_options(line):
         for pad in ["", *PADDING]:
-            text = VARIANTS[v].format(role=role, company=company, line=f"{option} " if option else "", earlier=earlier)
+            text = template.format(role=role, company=company, line=f"{option} " if option else "", earlier=earlier)
             text = f"{text} {pad}".strip()
             if lo <= word_count(text) <= hi:
                 message = text
@@ -253,9 +255,11 @@ def manual_original(it) -> dict:
 
 
 def due_followups(store, items: list, day: date, cfg: dict, facts: Facts, dnc=None,
-                  cap: int | None = None, manual: bool = False) -> tuple[list[FollowUp], dict[str, int]]:
+                  cap: int | None = None, manual: bool = False, facts_da: Facts | None = None,
+                  hold: dict[str, str] | None = None) -> tuple[list[FollowUp], dict[str, int]]:
     """Follow-ups to plan on `day`, oldest original first, at most `cap`; plus counts of why others aren't.
-    `manual`: a sent email with no Gmail record still counts (manual_original)."""
+    `manual`: a sent email with no Gmail record still counts (manual_original). DA-1: a DA email's follow-up uses
+    `facts_da`; `hold` maps target ids to why they wait (e.g. an earlier checklist never recorded)."""
     blocked = {it.company_id for it in items if it.outcome in HUMAN_OUTCOMES}
     done = {r["target_id"] for r in store.gmail_messages() if r["row_type"] == "followup"}
     done |= {e["target_id"] for e in store.events() if e["event"] == "followup"}
@@ -263,6 +267,7 @@ def due_followups(store, items: list, day: date, cfg: dict, facts: Facts, dnc=No
              and r["status"] in ("sent", "sending", "dropped")}
     waiting = awaiting_retry(store)
     stopped = stopped_targets(store)
+    cancelled = {t: store.get_state(f"followups_cancelled:{t}", "") or "" for t in ("sde", "da")}
     due, why_not = [], {}
     lo, hi = cfg["followup_words"]
     for it in items:
@@ -272,6 +277,12 @@ def due_followups(store, items: list, day: date, cfg: dict, facts: Facts, dnc=No
         if original is None and manual:
             original = manual_original(it)
         when, why = followup_status(store, it, day, cfg, dnc, blocked, original, done, waiting, stopped)
+        if not why and hold and it.target_id in hold:
+            why = hold[it.target_id]
+        track = getattr(it, "track", "sde")
+        if not why and (it.sent_date or "") <= cancelled.get(track, ""):
+            why = f"{track.upper()} follow-ups cancelled"
+        own = facts_da if track == "da" and facts_da is not None else facts
         if why:
             key = "not due yet" if why.startswith("due ") else why
             why_not[key] = why_not.get(key, 0) + 1
@@ -279,10 +290,10 @@ def due_followups(store, items: list, day: date, cfg: dict, facts: Facts, dnc=No
         fu = FollowUp(item=it, original=original, due=when)
         fu.body, fu.variant = build_followup(it.target_id, it.inputs.greeting, it.inputs.company,
                                              it.inputs.role_title if it.kind == "role" else "",
-                                             it.draft.body if it.draft else "", facts, lo, hi,
-                                             sent=original_day(original, it), day=day)
+                                             it.draft.body if it.draft else "", own, lo, hi,
+                                             sent=original_day(original, it), day=day, track=track)
         fu.subject = follow_subject(original["subject"] or (it.draft.subject if it.draft else ""))
-        fu.failures = validate_followup(fu.subject, fu.body, original["subject"] or "", it.inputs.greeting, facts,
+        fu.failures = validate_followup(fu.subject, fu.body, original["subject"] or "", it.inputs.greeting, own,
                                         False, lo, hi, sent=original_day(original, it), day=day)
         if fu.failures:
             why_not["follow-up text fails validation"] = why_not.get("follow-up text fails validation", 0) + 1

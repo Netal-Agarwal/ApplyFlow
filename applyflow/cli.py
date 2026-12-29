@@ -122,17 +122,21 @@ def cmd_report(args, profile, store) -> int:
     contacts = {name_key(c["company"] or ""): c for c in store.primary_contacts()}
     items = refresh_drafts(store, profile, _dnc())
     outreach = ""
+    track = profile.outreach["track"]
+    items.sort(key=lambda it: it.track != track)          # the batch's track first; each keeps its own order
     if items:
         day = parse_day(getattr(args, "date", None))
         batch, stored, gate = stored_or_preview_batch(store, profile, items, day)
         from applyflow.outreach import send_records, type_gates
         gates = type_gates(send_records(store), day, profile.outreach)
         from applyflow.outreach import recheck_due
-        outreach = outreach_sections(items, batch, day.isoformat(), stored, load_facts(profile).listing(),
+        from applyflow.da_drafting import has_da_facts, load_da_facts
+        facts = load_da_facts(profile) if track == "da" and has_da_facts(profile) else load_facts(profile)
+        outreach = outreach_sections(items, batch, day.isoformat(), stored, facts.listing(),
                                      "Per-type gate (2f): " + "; ".join(
                                          f"{k.replace('_', ' ')} {g.reason}" for k, g in gates.items()
                                          if k in ("evidence_guess", "general_inbox", "hiring_inbox")) + ".",
-                                     recheck=recheck_due(items, day))
+                                     recheck=recheck_due(items, day), track=track)
         outbox = write_outbox_csv(items, {it.target_id for it in batch}, out / "outbox.csv")
     html_path = write_html(rows, out / "opportunities.html", store.stats(), contacts, outreach)
     csv_path = write_csv(rows, out / "opportunities.csv")
@@ -173,7 +177,13 @@ def cmd_contacts(args, profile, store) -> int:
     from applyflow.contacts import DoNotContact, GitHubBudget, MXChecker, build_targets, find_contacts
     from applyflow.discovery import name_key
     client = _client(profile, args.min_interval)
-    targets = build_targets(store, profile, config.load_seeds(args.seeds), client)
+    if args.da:                                # DA-1: the best DA-fit companies with no usable address, deep pages too
+        from applyflow.da import lookup_targets
+        from applyflow.outreach import all_items, today
+        targets = lookup_targets(store, profile, all_items(store, profile, _dnc()), today())
+        args.deep = True
+    else:
+        targets = build_targets(store, profile, config.load_seeds(args.seeds), client)
     if args.company:
         wanted = name_key(args.company)
         targets = [t for t in targets if wanted and wanted in name_key(t.company)]
@@ -187,7 +197,10 @@ def cmd_contacts(args, profile, store) -> int:
     names = store.known_first_names()          # 2f: evidence for guesses (a published 'rahul@' shows first@)
     roles = sum(t.kind == "role" for t in targets)
     from applyflow.contacts import pending_targets
-    if args.wide:
+    if args.da:
+        pending, batch = targets, targets[:args.limit] if args.limit else targets
+        print(f"DA contact search: {len(pending)} DA-fit companies with no usable address; this batch {len(batch)}.")
+    elif args.wide:
         batch, pending = wide_targets(store, profile, targets, args.limit)
         print(f"Wide search (2h): {len(pending)} target(s) with a named person but no sendable address; "
               f"this batch {len(batch)}.")
@@ -200,8 +213,9 @@ def cmd_contacts(args, profile, store) -> int:
     if args.shard:                             # 2f: "i/n" - run n lookups side by side on disjoint targets
         import zlib
         i, n = (int(x) for x in args.shard.split("/"))
-        batch = [t for t in batch if zlib.crc32(t.key.encode()) % n == i]
-        pending = [t for t in pending if zlib.crc32(t.key.encode()) % n == i]
+        # DA-1: YC companies share a host (ycombinator.com): one shard, so its 1 request/second still holds
+        mine = lambda t: (0 if args.da and t.key.startswith("yc:") else zlib.crc32(t.key.encode()) % n) == i
+        batch, pending = [t for t in batch if mine(t)], [t for t in pending if mine(t)]
     skipped = len(targets) - len(pending)
     recent = "" if args.force else f"; {skipped} checked in the last {days} days are skipped"
     print(f"Finding contacts for {len(targets)} targets ({roles} with A/B roles, {len(targets) - roles} general "
@@ -416,6 +430,8 @@ def cmd_import_targets(args, profile, store) -> int:
 def cmd_role_check(args, profile, store) -> int:
     from applyflow.outreach import build_items
     from applyflow.refill import check_roles
+    if args.da:
+        return _da_role_check(args, profile, store)
     have = store.role_matches()
     since = {r[0] for r in store.conn.execute("SELECT company_key FROM contact_checks WHERE checked_at >= ?",
                                               (args.checked_since,))} if args.checked_since else None
@@ -428,6 +444,65 @@ def cmd_role_check(args, profile, store) -> int:
     print(f"Checking {len(keys)} target(s) for an open role that fits (ATS board, else careers page)...")
     counts = check_roles(store, _client(profile, args.min_interval), profile, keys, log=print)
     print("Role matches: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    return 0
+
+
+def cmd_da_fit(args, profile, store) -> int:
+    """DA-1: score every pool company and target for the analyst track (offline) and store the result."""
+    from applyflow.da import SECTOR_LABELS, score_all as score_da
+    from applyflow.outreach import parse_day
+    fits = score_da(store, profile, parse_day(args.date))
+    store.save_da_targets(fits)
+    levels = {k: [f for f in fits if f.level == k] for k in ("strong", "medium", "weak", "excluded")}
+    print(f"{len(fits)} companies scored: " + ", ".join(f"{k} {len(v)}" for k, v in levels.items()))
+    sectors: dict[str, int] = {}
+    for f in levels["strong"] + levels["medium"]:
+        sectors[f.sector] = sectors.get(f.sector, 0) + 1
+    print("Strong + medium by sector: " + ", ".join(
+        f"{SECTOR_LABELS[k]} {n}" for k, n in sorted(sectors.items(), key=lambda kv: -kv[1])))
+    why: dict[str, int] = {}
+    for f in levels["weak"] + levels["excluded"]:
+        r = next((r for r in f.reasons if r.startswith(("weak:", "excluded:"))), "score too low")
+        r = r.split(" (")[0]
+        why["under ~20 people" if "people" in r else r] = why.get("under ~20 people" if "people" in r else r, 0) + 1
+    for r, n in sorted(why.items(), key=lambda kv: -kv[1])[:15]:
+        print(f"  {n:>5}  {r}")
+    if args.explain:
+        from applyflow.discovery import name_key
+        for f in fits:
+            if name_key(args.explain) in name_key(f.company):
+                print(f"\n{f.company} ({f.key}) {f.level} {f.score} {f.sector}")
+                print("\n".join(f"  {r}" for r in f.reasons))
+    return 0
+
+
+def _da_role_check(args, profile, store) -> int:
+    """DA-1: analyst openings (intern, new grad or no stated experience; India or remote-India) at DA-fit companies."""
+    import zlib
+    from applyflow.da import analyst_role_match
+    from applyflow.outreach import all_items
+    have = store.role_matches("da")
+    checks = {c["company_key"]: c for c in store.contact_checks()}
+    items = [it for it in all_items(store, profile, _dnc()) if it.track == "da" and it.company_key not in have
+             and it.status in (("apply_only",) if args.large else ("ready", "apply_only", "no_contact", "unsendable"))
+             and not it.protected and it.domain]
+    items.sort(key=lambda it: (it.status != "ready", -it.da_score))
+    items = items[:args.limit] if args.limit else items
+    if args.shard:
+        i, n = (int(x) for x in args.shard.split("/"))
+        # every YC company in one shard: they share a host (ycombinator.com), so its 1 request/second still holds
+        items = [it for it in items if (0 if it.company_key.startswith("yc:") else zlib.crc32(it.domain.encode()) % n) == i]
+    client, counts = _client(profile, args.min_interval), {}
+    print(f"Checking {len(items)} DA-fit companies for an analyst opening...")
+    for it in items:
+        careers = json.loads(checks[it.company_key]["details"] or "{}").get("careers_page", "")
+        slug = it.company_key[3:] if it.company_key.startswith("yc:") else ""
+        res = analyst_role_match(client, it.inputs.website or f"https://{it.domain}", careers, slug)
+        store.save_role_match(it.company_key, res["source"], res["match"], title=res.get("title", ""),
+                              url=res.get("url", ""), note=res.get("note", ""), track="da")
+        counts[res["match"]] = counts.get(res["match"], 0) + 1
+        print(f"  {it.company:<28} {res['match']:<7} {res.get('title', '')[:44]} - {res.get('note', '')}")
+    print("Analyst openings: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     return 0
 
 
@@ -548,6 +623,20 @@ def cmd_referrals(args, profile, store) -> int:
 
 def cmd_direct_apply(args, profile, store) -> int:
     """2h: output/direct_apply.csv - fitting roles at large / form-only companies and stopped-inbox companies."""
+    if args.da:
+        from applyflow.da import direct_apply_rows
+        from applyflow.outreach import all_items
+        import csv
+        rows = direct_apply_rows([it for it in all_items(store, profile, _dnc()) if it.track == "da"],
+                                 store.role_matches("da"))
+        path = Path(args.out) / "direct_apply_da.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=["company", "sector", "da_score", "team_size", "role_title", "link", "note"])
+            w.writeheader()
+            w.writerows(rows)
+        print(f"{len(rows)} companies written to {path}, {sum(1 for r in rows if r['role_title'])} with an analyst opening")
+        return 0
     from applyflow.direct_apply import build_direct_apply, write_direct_apply
     from applyflow.outreach import build_items
     items = build_items(store, profile, _dnc())
@@ -562,10 +651,12 @@ def cmd_direct_apply(args, profile, store) -> int:
 
 
 def cmd_safe_contacts(args, profile, store) -> int:
-    from applyflow.outreach import KIND_LABELS, build_items, mark_queued
+    from applyflow.outreach import KIND_LABELS, all_items, mark_queued
     from applyflow.refill import safe_summary
-    items = build_items(store, profile, _dnc())
+    track = args.track or profile.outreach["track"]
+    items = [it for it in all_items(store, profile, _dnc()) if it.track == track]
     mark_queued(store, items)
+    print(f"Track: {track}")
     s = safe_summary(items, int(profile.outreach["daily_batch"]), int(profile.outreach["general_inbox_per_day"]),
                      args.guessed_per_day)
     print("Ready, unsent targets by contact kind:")
@@ -885,6 +976,9 @@ def cmd_reconcile(args, profile, store) -> int:
 
 
 def cmd_plan(args, profile, store) -> int:
+    if profile.outreach["track"] == "da":     # DA-1: the engine attaches the SDE resume and knows one track only
+        print("error: the sending engine only knows the SDE track; DA batches are sent by hand (`queue` / `daily`)")
+        return 1
     from applyflow.followups import next_working_day
     from applyflow.outreach import Freshness, parse_day
     from applyflow.sending import now_ist, plan_day
@@ -925,6 +1019,9 @@ def cmd_plan(args, profile, store) -> int:
 
 
 def cmd_send(args, profile, store) -> int:
+    if profile.outreach["track"] == "da":     # DA-1: the engine attaches the SDE resume and knows one track only
+        print("error: the sending engine only knows the SDE track; DA batches are sent by hand (`queue` / `daily`)")
+        return 1
     from applyflow.outreach import Freshness
     from applyflow.sending import LockBusy, brake_reasons, now_ist, send_day
     _stamp("send" + (" --dry-run" if args.dry_run else " --to-self" if args.to_self else ""))
@@ -1060,6 +1157,32 @@ def cmd_summary(args, profile, store) -> int:
     from applyflow.sending import summary
     print(summary(store, profile, parse_day(args.date), _dnc()))
     return 0
+
+
+def cmd_cancel_followups(args, profile, store) -> int:
+    """No more follow-ups to this track's emails sent up to a day. Nothing is marked sent or stopped, so the companies
+    stay open to the re-contact policy."""
+    from applyflow.outreach import parse_day
+    day = parse_day(args.through).isoformat()
+    store.set_state(f"followups_cancelled:{args.track}", day)
+    print(f"Follow-ups to {args.track.upper()} emails sent on or before {day} are cancelled (none marked sent).")
+    return 0
+
+
+def cmd_batch_files(args, profile, store) -> int:
+    """DA-1: the day's files (batch, follow-up checklist, HTML report) for a batch `queue` stored; marks nothing."""
+    from applyflow.manual import DailyResult, write_day_files
+    from applyflow.outreach import parse_day
+    day = parse_day(args.date)
+    if not store.queue(day.isoformat()):
+        print(f"No stored batch for {day}: run `queue --date {day}` first.")
+        return 1
+    res = write_day_files(store, profile, day, DailyResult(sent_day=""), args.followups, _dnc())
+    bad = [o for o in res.rows if o["problems"]]
+    print(f"{len(res.rows)} row(s) -> {res.batch_path}; {len(bad)} with problems" + "".join(
+        f"\n  {o.get('company', o['tid'])}: {'; '.join(o['problems'])}" for o in bad))
+    print(f"{len(res.followups)} follow-up(s) due -> {res.followups_path}")
+    return cmd_report(argparse.Namespace(out=str(config.OUTPUT_DIR), min_tier="B", date=res.next_day), profile, store)
 
 
 def cmd_daily(args, profile, store) -> int:
@@ -1284,6 +1407,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--deep", action="store_true",
                    help="2e: read more pages (team, about-us, careers, jobs, join, contact, privacy, terms, footer "
                         "links) for targets with no safe contact (2f: and new targets never looked up)")
+    p.add_argument("--da", action="store_true",
+                   help="DA-1: deep search for the best DA-fit companies with no usable address (run `da-fit` first)")
     p.add_argument("--shard", help="2f: i/n - only targets whose key hashes to i of n (parallel runs)")
     p.add_argument("--wide", action="store_true",
                    help="2h: up to 25 of the site's own pages from its sitemap and links (blog, press, events, "
@@ -1364,6 +1489,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="build the next batch even if the daily brake tripped")
     p.set_defaults(func=cmd_daily)
 
+    p = sub.add_parser("cancel-followups", help="stop a track's remaining follow-ups without marking them sent")
+    p.add_argument("--track", choices=["sde", "da"], required=True)
+    p.add_argument("--through", help="emails sent on or before this day (default today)")
+    p.set_defaults(func=cmd_cancel_followups)
+
+    p = sub.add_parser("batch-files", help="DA-1: write batch_<day>.md, followups_<day>.md and the report for a stored batch")
+    p.add_argument("--date", required=True)
+    p.add_argument("--followups", type=int, default=10, help="most follow-ups on the checklist (default 10)")
+    p.set_defaults(func=cmd_batch_files)
+
     # -- Phase 3: Gmail sending engine (kept, not used: sending is manual since 2026-11-02) --
     sub.add_parser("gmail-login", help="3: authorise Gmail (gmail.send + gmail.readonly) in your browser"
                    ).set_defaults(func=cmd_gmail_login)
@@ -1432,11 +1567,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("role-check", help="2e: look for an open role that fits at targets without a role match")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--all", action="store_true", help="every ready target, not only pool / manual ones")
+    p.add_argument("--da", action="store_true", help="DA-1: analyst openings at DA-fit companies")
+    p.add_argument("--large", action="store_true", help="DA-1: only large companies with no hiring inbox (with --da)")
+    p.add_argument("--shard", help="DA-1: i/n - parallel runs on disjoint companies (with --da)")
     p.add_argument("--checked-since", help="2f: only targets looked up on or after this day (YYYY-MM-DD)")
     p.set_defaults(func=cmd_role_check)
 
+    p = sub.add_parser("da-fit", help="DA-1: score every company for the data-analyst track (offline)")
+    p.add_argument("--date", help="score as of this day (default today)")
+    p.add_argument("--explain", help="also print the reasons for companies whose name contains this")
+    p.set_defaults(func=cmd_da_fit)
+
     p = sub.add_parser("safe-contacts", help="2e: unsent safe contacts by kind and the sending days they cover")
     p.add_argument("--guessed-per-day", type=int, default=7)
+    p.add_argument("--track", choices=["sde", "da"], help="DA-1: default is the profile's outreach.track")
     p.set_defaults(func=cmd_safe_contacts)
 
     p = sub.add_parser("supply", help="2f: fintech lists, consultancies, GitHub lists, YC fintech -> the pool")
@@ -1468,6 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("direct-apply", help="2h: output/direct_apply.csv - roles to apply for at large / form-only "
                                             "companies (and companies whose inbox bounced)")
     p.add_argument("--out", default=str(config.OUTPUT_DIR))
+    p.add_argument("--da", action="store_true", help="DA-1: output/direct_apply_da.csv from the stored analyst openings "
+                                                      "(run `role-check --da --large` first; offline)")
     p.set_defaults(func=cmd_direct_apply)
 
     p = sub.add_parser("discover", help="find hiring startups and their job boards automatically")

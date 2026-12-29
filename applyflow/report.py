@@ -166,7 +166,7 @@ def write_pool_csv(scored, path: Path) -> Path:
     return path
 
 
-OUTBOX_FIELDS = ["priority", "target_id", "company", "type", "why", "hiring_likelihood", "status", "send_tier",
+OUTBOX_FIELDS = ["track", "priority", "target_id", "company", "type", "why", "hiring_likelihood", "status", "send_tier",
                  "in_batch", "to",
                  "contact_name", "contact_role", "confidence", "backups", "subject", "body", "resume_action",
                  "draft_source", "validation_notes", "sent_date", "gmail_url"]
@@ -181,7 +181,7 @@ def write_outbox_csv(items, batch_ids: set[str], path: Path) -> Path:
         for it in items:
             a, d = it.address, it.draft
             writer.writerow({
-                "priority": it.priority, "target_id": it.target_id, "company": it.company, "type": it.kind,
+                "track": it.track, "priority": it.priority, "target_id": it.target_id, "company": it.company, "type": it.kind,
                 "why": it.why, "hiring_likelihood": "" if it.hl_score is None else it.hl_score,
                 "status": it.status, "send_tier": it.send_tier or "",
                 "in_batch": "yes" if it.target_id in batch_ids else "",
@@ -198,7 +198,8 @@ def write_outbox_csv(items, batch_ids: set[str], path: Path) -> Path:
 _STATUS_LABELS = {"ready": "ready", "sent": "sent", "exhausted": "all addresses bounced",
                   "stopped": "bounced (on hold)",
                   "do_not_contact": "do not contact", "no_contact": "no contact found",
-                  "apply_only": "apply via posting", "no_domain": "no domain", "dropped": "dropped (2c.1)"}
+                  "apply_only": "apply via posting", "no_domain": "no domain", "dropped": "dropped (2c.1)",
+                  "held": "held (re-contact policy)"}
 
 
 def _outreach_card(it, in_batch: bool) -> str:
@@ -206,7 +207,8 @@ def _outreach_card(it, in_batch: bool) -> str:
     a, d = it.address, it.draft
     tier = f"T{it.send_tier}" if it.send_tier else "–"
     to = it.sent_email or (a.email if a else "")
-    tags = [f'<span class="tag action"{f" title={chr(34)}{e(it.status_note)}{chr(34)}" if it.status_note else ""}>'
+    tags = [f'<span class="tag action">{e(it.track.upper())}</span>' if it.track == "da" else "",
+            f'<span class="tag action"{f" title={chr(34)}{e(it.status_note)}{chr(34)}" if it.status_note else ""}>'
             f'{e(_STATUS_LABELS.get(it.status, it.status))}'
             + (f" {e(it.sent_date)}" if it.sent_date else "") + "</span>",
             f'<span class="tag">{e(it.kind.replace("_", " "))}</span>']
@@ -227,7 +229,11 @@ def _outreach_card(it, in_batch: bool) -> str:
                        for label, url in it.manual_links)
     if a and a.proof:
         contact += f'<div class="line muted"><b>Source proof:</b> {e(a.proof)}</div>'
-    if it.hl_score is not None:
+    if it.track == "da":
+        contact += (f'<div class="line muted"><b>{e("Re-contact" if it.contact_state == "recontact" else "New")}:</b> '
+                    f'{e(it.contact_note)}</div><details><summary>DA fit {it.da_score}/100 ({e(it.da_level)})</summary><ul>'
+                    + "".join(f"<li>{e(r)}</li>" for r in it.da_reasons) + "</ul></details>")
+    elif it.hl_score is not None:
         contact += (f'<details><summary>Hiring likelihood {it.hl_score}/100</summary><ul>'
                     + "".join(f"<li>{e(r)}</li>" for r in it.hl_reasons) + "</ul></details>")
     notes = d.failures or d.template_failures
@@ -274,7 +280,7 @@ def recheck_section(due: list) -> str:
 
 
 def outreach_sections(items, batch: list, batch_day: str, batch_stored: bool, facts_lines: list[str],
-                      tier3_note: str = "", recheck: list | None = None) -> str:
+                      tier3_note: str = "", recheck: list | None = None, track: str = "sde") -> str:
     """Today's batch and every outreach target (Phase 2b), as HTML (2g: the Recheck list first, when due)."""
     e = html.escape
     batch_ids = {it.target_id for it in batch}
@@ -293,6 +299,7 @@ def outreach_sections(items, batch: list, batch_day: str, batch_stored: bool, fa
         f'<h1>Today\'s batch · {e(batch_day)}</h1>'
         f'<p class="sub">{len(batch)} emails ({e(origin)}). Nothing is sent by ApplyFlow: open each in Gmail, '
         f'attach the resume where it says <b>attach</b>, send, then <code>mark-sent</code>.'
+        + ("<br><b>DA track:</b> attach the DA resume to every email, not the SDE one." if track == "da" else "")
         + (f'<br>{e(tier3_note)}' if tier3_note else "") + '</p>'
         f'<div class="stats">{"".join(f"<div class=stat><b>{v}</b><span>{e(k)}</span></div>" for k, v in stats)}</div>'
         f'{batch_html}'

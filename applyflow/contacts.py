@@ -350,9 +350,11 @@ def pattern_of(local: str, name: str) -> str:
 
 _TITLE_RE = re.compile(
     r"\b(co-?founder|founder|ceo|cto|chief (?:executive|technology|technical|operating|product) officer|"
-    r"head of (?:engineering|technology|tech|talent|people|hr)|vp,? (?:of )?engineering|"
+    r"head of (?:engineering|technology|tech|talent|people|hr|data|analytics|business intelligence|insights)|"
+    r"chief (?:data|analytics|people|human resources) officer|(?:data|analytics|hr) (?:head|director)|"
+    r"director of (?:data|analytics)|(?:analytics|business intelligence|insights) (?:manager|lead)|vp,? (?:of )?engineering|"
     r"vice president,? (?:of )?engineering|director of engineering|engineering manager|engineering lead|"
-    r"tech(?:nical)? lead|recruiter|talent (?:acquisition|partner|lead)|hr (?:manager|lead|business partner)|"
+    r"tech(?:nical)? lead|recruiter|talent (?:acquisition|partner|lead)|hr (?:manager|lead|executive|business partner)|"
     r"human resources|people (?:operations|partner))\b", re.I)
 _TOKEN = r"[A-Z][a-z]+(?:['-][A-Z]?[a-z]+)?"
 _NAME = rf"{_TOKEN}(?: {_TOKEN}){{1,3}}"

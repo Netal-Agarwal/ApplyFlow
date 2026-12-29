@@ -48,14 +48,15 @@ from applyflow.text import page_summary
 Log = Callable[[str], None]
 
 STATUS_ORDER = {"ready": 0, "sent": 1, "exhausted": 2, "stopped": 2, "do_not_contact": 3, "no_contact": 4, "apply_only": 5,
-                "no_domain": 6, "dropped": 7, "unsendable": 8, "duplicate": 9}
+                "no_domain": 6, "dropped": 7, "unsendable": 8, "duplicate": 9, "held": 9}
 STATUS_LABELS = {"ready": "ready to send", "sent": "sent", "exhausted": "every address bounced",
                  "stopped": "bounced; its other addresses are on hold",
                  "do_not_contact": "on the do-not-contact list", "no_contact": "no contact found",
                  "apply_only": "apply via the posting", "no_domain": "no website domain",
                  "dropped": "dropped from the pool (2c.1 rules)",
                 "unsendable": "only info@ / contact@ or legal-page addresses (not sent to, 2e)",
-                "duplicate": "another target for the same company is sent, queued or ahead of it"}
+                "duplicate": "another target for the same company is sent, queued or ahead of it",
+                "held": "held by the DA re-contact policy"}
 KIND_ORDER = {"role": 0, "manual": 1, "general_outreach": 2}
 # 2g: what a reply means. Every outcome stops follow-ups; auto_ack also confirms delivery; declined_warm targets come
 # back in the report's Recheck list on their recheck date.
@@ -200,6 +201,7 @@ class Address:
     proof: str = ""                # company site | posting | manual | github profile | demoted: ...
     evidence: dict = field(default_factory=dict)      # 2f: the proof behind a sendable guess
     company: str = ""              # for classify_published
+    track: str = "sde"             # DA-1: on the DA track named heads of analytics / data count as hiring people too
 
     @property
     def tier(self) -> int | None:
@@ -209,6 +211,10 @@ class Address:
     def kind(self) -> str:
         kind = contact_kind(self.email, self.confidence, self.source_url, self.name, self.source, self.evidence,
                             self.role)
+        if kind == "other" and self.track == "da" and self.name and self.confidence == "verified":
+            from applyflow.da import da_group
+            if da_group(self.role) != "other" and not shared_inbox(self.email):
+                return "verified_person"
         return classify_published(self.email, self.role, self.source_url, self.company)[0] if kind == "other" else kind
 
     @property
@@ -287,6 +293,14 @@ class OutreachItem:
     replied_by: str = ""                       # 2g: "Name <email>" of the person who replied, if any
     keep_followup: bool = False                # 3: an auto-reply saying a person will respond (follow-up still due)
     fit_hold: str = ""                         # 2026-11-03: no India team / remote-India hiring, or not a tech company
+    track: str = "sde"                         # DA-1: sde | da (DA items: applyflow/da.py)
+    da_score: int = 0
+    da_level: str = ""
+    da_reasons: list[str] = field(default_factory=list)
+    contact_state: str = ""                    # DA-1: new (never emailed) | recontact
+    contact_note: str = ""
+    contact_why: str = ""
+    base_sector: str = ""                      # DA-1: the 2f sector, for the hello@ rule (`sector` is the DA one)
 
     @property
     def followups_stopped(self) -> bool:
@@ -689,8 +703,16 @@ def _links(item: OutreachItem) -> list[tuple[str, str]]:
     return links
 
 
-def refresh_drafts(store, profile: Profile, dnc: DoNotContact | None = None) -> list[OutreachItem]:
-    items = build_items(store, profile, dnc)
+def all_items(store, profile: Profile, dnc: DoNotContact | None = None, day: date | None = None) -> list[OutreachItem]:
+    """DA-1: every item of both tracks: the SDE targets, then the DA ones (none until `da-fit` has run)."""
+    from applyflow.da import build_da_items
+    sde = build_items(store, profile, dnc, day=day)
+    return sde + build_da_items(store, profile, sde, dnc, day)
+
+
+def refresh_drafts(store, profile: Profile, dnc: DoNotContact | None = None,
+                   day: date | None = None) -> list[OutreachItem]:
+    items = all_items(store, profile, dnc, day)
     store.save_drafts(items)
     return items
 
@@ -762,8 +784,10 @@ class ImportResult:
 
 def import_written(store, profile: Profile, written_dir: Path, dnc: DoNotContact | None = None) -> list[ImportResult]:
     """Load output/drafts/written/<id>.md files; a draft that fails validation stays on the template."""
-    items = {it.target_id: it for it in build_items(store, profile, dnc)}
+    items = {it.target_id: it for it in all_items(store, profile, dnc)}
     facts, terms, cfg = load_facts(profile), tech_terms(profile), profile.outreach
+    from applyflow.da import da_checker
+    check_da = da_checker(profile)
     results = []
     for path in sorted(written_dir.glob("*.md")):
         tid = path.stem
@@ -776,8 +800,8 @@ def import_written(store, profile: Profile, written_dir: Path, dnc: DoNotContact
             results.append(ImportResult(tid, path.name, False, [f"not in the fixed format: {exc}"]))
             continue
         store.save_written(tid, subject, body, str(path))
-        failures = check_written(subject, body, items[tid].inputs, facts, int(cfg["min_words"]),
-                                 int(cfg["max_words"]), terms)
+        failures = check_da(subject, body, items[tid].inputs) if items[tid].track == "da" else \
+            check_written(subject, body, items[tid].inputs, facts, int(cfg["min_words"]), int(cfg["max_words"]), terms)
         results.append(ImportResult(tid, path.name, not failures, failures))
     refresh_drafts(store, profile, dnc)
     return results
@@ -930,7 +954,7 @@ class BatchRules:
             return "no validated Claude draft"
         kind = it.address.kind if it.address else ""
         if kind == "general_inbox" and self.general_max_team is not None and (
-                it.sector != "startup" or (it.team_size or 0) > self.general_max_team):
+                (it.base_sector or it.sector) != "startup" or (it.team_size or 0) > self.general_max_team):
             return "hello@ at a company that isn't a small startup"
         return ""
 
@@ -1138,8 +1162,10 @@ def make_queue(store, profile: Profile, day: date, size: int | None = None, dnc:
     skip = skip or set()
 
     def build():
-        built = refresh_drafts(store, profile, dnc) if save else build_items(store, profile, dnc, day=day)
+        built = refresh_drafts(store, profile, dnc, day) if save else all_items(store, profile, dnc, day)
         return [it for it in built if it.target_id not in skip]
+
+    track = profile.outreach.get("track", "sde")            # DA-1: a new batch holds one track only
 
     items = build()
     mark_queued(store, items)
@@ -1157,7 +1183,8 @@ def make_queue(store, profile: Profile, day: date, size: int | None = None, dnc:
     gates["_rules"] = batch_rules(profile.outreach)
     checked: set[str] = set()
     while True:
-        batch = pick_batch(items, day, size, store.send_history(day.isoformat()), profile.outreach["tier3"],
+        batch = pick_batch([it for it in items if it.track == track], day, size, store.send_history(day.isoformat()),
+                           profile.outreach["tier3"],
                            sent_today + carried(), general_cap=_general_cap(profile), gates=gates)
         if fresh is None:
             break
@@ -1185,6 +1212,7 @@ def stored_or_preview_batch(store, profile: Profile, items: list[OutreachItem],
     by_id = {it.target_id: it for it in items}
     rows = store.queue(day.isoformat())
     mark_queued(store, items)
+    items = [it for it in items if it.track == profile.outreach.get("track", "sde")]
     batch = pick_batch(items, day, int(profile.outreach["daily_batch"]), store.send_history(day.isoformat()),
                        profile.outreach["tier3"], general_cap=_general_cap(profile),
                        gates=type_gates(send_records(store), day, profile.outreach))
@@ -1198,7 +1226,7 @@ class OutreachError(ValueError):
 
 
 def _find(items: list[OutreachItem], tid: str) -> OutreachItem:
-    for it in items:
+    for it in sorted(items, key=lambda i: i.target_id != tid):     # an exact id first (both tracks share keys)
         if it.target_id == tid or it.company_key == tid:
             return it
     matches = [it for it in items if tid.lower() in it.target_id or tid.lower() in it.company.lower()]
@@ -1209,7 +1237,7 @@ def _find(items: list[OutreachItem], tid: str) -> OutreachItem:
 
 
 def mark_sent(store, profile: Profile, tid: str, day: date, dnc: DoNotContact | None = None) -> OutreachItem:
-    items = build_items(store, profile, dnc)
+    items = all_items(store, profile, dnc)
     it = _find(items, tid)
     if it.status == "sent":
         raise OutreachError(f"{it.target_id} was already sent to {it.sent_email} on {it.sent_date}")
@@ -1226,7 +1254,7 @@ def mark_batch_sent(store, profile: Profile, batch_day: date, dnc: DoNotContact 
     rows = store.queue(batch_day.isoformat())
     if not rows:
         raise OutreachError(f"no queue stored for {batch_day.isoformat()}; run `queue --date {batch_day.isoformat()}` first")
-    items = {it.target_id: it for it in build_items(store, profile, dnc)}
+    items = {it.target_id: it for it in all_items(store, profile, dnc)}
     # 2h: a row already marked sent stays marked once, even when a bounce reopened its target (Castler: careers@
     # bounced, hr@ reopened it, and a rerun marked careers@ sent a second time)
     done = {(e["target_id"], e["email"]) for e in store.events() if e["event"] == "sent"}
@@ -1290,6 +1318,9 @@ def find_sent_target(items: list[OutreachItem], email: str) -> OutreachItem:
     if not hits:
         domain = email.split("@", 1)[-1]
         hits = [it for it in items if it.sent_email and it.sent_email.lower().split("@", 1)[-1] == domain]
+    if len({it.track for it in hits}) > 1:         # DA-1: emailed on both tracks: a reply answers the latest email
+        latest = max(it.sent_date for it in hits)
+        hits = [it for it in hits if it.sent_date == latest]
     if len(hits) != 1:
         raise OutreachError(f"{len(hits) or 'no'} sent target(s) for {email}"
                             + (" - mark it sent first (`mark-sent <id> --date ...`)" if not hits else ""))
@@ -1316,7 +1347,7 @@ def mark_replied(store, profile: Profile, email: str, outcome: str, day: date, r
         recheck = parse_day(recheck).isoformat()
     if outcome == "declined_warm" and not recheck:
         raise OutreachError("declined_warm needs --recheck YYYY-MM-DD")
-    it = find_sent_target(build_items(store, profile, dnc), email)
+    it = find_sent_target(all_items(store, profile, dnc), email)
     who = ""
     if contact:
         name, addr = parse_contact(contact)
@@ -1340,7 +1371,7 @@ def mark_bounced(store, profile: Profile, tid: str, day: date, dnc: DoNotContact
                  stop: bool = False) -> OutreachItem:
     """Record a bounce of the last address sent to; returns the target with its next address. With `stop`, the
     target isn't moved on: its alternates and backups are put on hold (status 'stopped', never queued)."""
-    it = _find(build_items(store, profile, dnc), tid)
+    it = _find(all_items(store, profile, dnc), tid)
     if it.status != "sent":
         raise OutreachError(f"{it.target_id} has no sent email to bounce (status: {STATUS_LABELS.get(it.status, it.status)})")
     store.add_event(it.target_id, it.company_key, it.sent_email, "bounced", day.isoformat())
@@ -1388,7 +1419,7 @@ def add_target(store, profile: Profile, client, company: str, website: str, note
     if before_drafts is not None:
         before_drafts(key)
     items = refresh_drafts(store, profile, dnc)
-    it = next(i for i in items if i.company_key == key)
+    it = next(i for i in items if i.company_key == key and i.track == "sde")
     if out_dir is not None:
         write_packets(items, profile, out_dir, only={it.target_id})
     return it

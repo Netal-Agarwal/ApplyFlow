@@ -67,6 +67,57 @@ candidate:
         detail: "a serverless file service on 6 AWS Lambda functions with DynamoDB metadata search"
         short: "a serverless file service on 6 AWS Lambda functions with DynamoDB metadata search"
         keywords: [cloud, aws, serverless, infrastructure, payments, fintech]
+  # Phase DA-1: the only facts a data-analyst (DA) draft may state, from your analyst resume. Projects need a `kind`
+  # (commerce | experiment | documents), a `mark` (how a draft names the project), and whole sentences to use as the
+  # lead (`pitches`) or second (`second`) project, each with exactly one figure.
+  facts_da:
+    first_name: "Your"
+    degree_short: "B.Tech CS"
+    college_short: "Example University"
+    signature_title: "B.Tech CS, Example University (2027)"
+    subject_tag: "B.Tech CS (Example University, 2027)"
+    summary: "Final-year student who analyses data in SQL, Python, Excel and Power BI"
+    education: "B.Tech in Computer Science, Example University, 2023 - 2027"
+    graduation: "May 2027"
+    internship: "a six-month analyst internship from January 2027"
+    full_time: "a full-time analyst role from mid-2027"
+    focus: "data analysis"
+    skills: ["SQL: PostgreSQL", "Python: pandas, statsmodels", "Spreadsheets: Excel", "Reporting: Power BI"]
+    projects:
+      - name: "Shop Retention Analysis"
+        kind: commerce
+        mark: "retention analysis"
+        public_data: true
+        stack: "PostgreSQL, Python (pandas), Power BI"
+        when: "Nov 2026 - Present"
+        detail: "10,000 orders from a public e-commerce data set; 3.5% of customers buy again within 90 days"
+        findings: true      # the analysis is done: past-tense findings, never "completed / finished / launched"
+        pitches: ["I ran a retention analysis of 10,000 orders from a public e-commerce data set in SQL and Python, and found that a customer's first order says very little about who comes back."]
+        second: ["I also ran a retention analysis of 10,000 orders from a public e-commerce data set."]
+      - name: "Email Campaign Test"
+        kind: experiment
+        mark: "email test"
+        public_data: true
+        stack: "PostgreSQL, Python (statsmodels)"
+        when: "Dec 2026 - Present"
+        detail: "a public email test: the best email lifted spend by $0.50 per customer (95% CI $0.30-$0.70); an in-sample targeting gain of $200 per 1,000 customers did not hold up on a 50/50 hold-out"
+        findings: true
+        figures: 2          # most figures allowed in its sentence (default 1)
+        must_say:           # regexes the lead project's text must match
+          "the $0.50 lift with its 95% CI": "\\$0\\.50 per customer \\(95% CI"
+          "that the targeting gain did not hold up": "\\$200 per 1,000 customers[^?]*did not hold up"
+        never_alone:        # a figure that misleads without "did not hold up"
+          "\\$200": "say it did not hold up on the hold-out"
+        pitches: ["I analysed a public email test and found that the best email lifted spend by $0.50 per customer (95% CI $0.30–$0.70), while an in-sample targeting gain of $200 per 1,000 customers did not hold up on the 50/50 hold-out."]
+        second: ["I also analysed a public email test, where the best email lifted spend by $0.50 per customer (95% CI $0.30–$0.70)."]
+      - name: "Case Law Search"
+        kind: documents
+        mark: "court rulings"
+        stack: "Python, Neo4j"
+        when: "Jan 2026 - Present"
+        detail: "500 public court rulings turned into structured fields"
+        pitches: ["One of my projects turns 500 court rulings into structured fields such as judge, court and verdict, so that they can be searched and compared."]
+        second: ["Another project of mine turns 500 court rulings into structured, searchable fields."]
 
 # ---------------------------------------------------------------------------
 # Tracks: which kinds of openings you want.
@@ -306,6 +357,8 @@ never_cold_email: ["Darwinbox"]
 # you send from Gmail and record it with `mark-sent`.
 # ---------------------------------------------------------------------------
 outreach:
+  track: sde               # which track new batches are built for: sde | da (Phase DA-1; defaults in config.py)
+  # da: {resume_pdf: config/private/Your_Analyst_Resume.pdf, large_companies: [], exclude: [], sectors: {}}
   daily_batch: 30          # emails picked by `queue` per day
   tier3:                   # guessed addresses (send tier 3), inside the same daily_batch total
     unlock_after_days: 2   # calendar days after the first mark-sent, and only if nothing has bounced
